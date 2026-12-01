@@ -208,6 +208,31 @@ function totalFrom(counter, allKeys) {
   return counter.n + extra;
 }
 
+/* ==================== 发信回执（排障用） ====================
+ * 2026-12-01：cron 每天触发成功、手动补发能收到，但有两天的日报没到。
+ * 老 send_email(MailChannels) 的 send() 是黑盒，失败只进 console。
+ * 这里把每次日报的结果（含 error.code）写进 KV 一个键，供 ?receipt=1 直接读。
+ * 1 写/次，沿用现有 KV，不影响 daily=1 的统计口径。
+ */
+async function writeReceipt(env, r, source) {
+  if (!env.EXPORT_LOG) return;
+  try {
+    await env.EXPORT_LOG.put('report:last', JSON.stringify({
+      ts: Date.now(),
+      source: source || 'manual',
+      ok: !!r.ok,
+      date: r.date || null,
+      total: r.total || 0,
+      error: r.error || null,
+      code: r.code || null,
+      messageId: r.messageId || null,
+      attempts: r.attempts || 1,
+    }));
+  } catch (e) {
+    console.error('receipt write failed:', (e && e.message) || e);
+  }
+}
+
 /* ==================== 日报文本 ==================== */
 
 /** 生成日报正文（纯文本） */
@@ -294,7 +319,7 @@ function buildDailyText(day, totalAll, prevTotal) {
  * 统计并发送日报。
  * @param dateKey 要统计的北京日期；不传则默认「昨天」
  */
-async function sendDailyReport(env, ctx, dateKey) {
+async function sendDailyReport(env, ctx, dateKey, source) {
   const kv = env.EXPORT_LOG;
   if (!kv) return { ok: false, error: 'no KV binding' };
 
@@ -318,16 +343,48 @@ async function sendDailyReport(env, ctx, dateKey) {
   const subject = '刀模导出日报 · ' + target + ' · ' + day.total + ' 次';
 
   if (!env.MAILCHANNELS) {
-    return { ok: false, error: 'no MAILCHANNELS binding', date: target, total: day.total, text };
+    const r = { ok: false, error: 'no MAILCHANNELS binding', date: target, total: day.total, text };
+    await writeReceipt(env, r, source);
+    return r;
   }
 
-  try {
-    await env.MAILCHANNELS.send({ from: FROM_EMAIL, to: TARGET_EMAIL, subject, text });
-    return { ok: true, date: target, total: day.total, text };
-  } catch (e) {
-    console.error('Daily email failed:', (e && e.message) || e);
-    return { ok: false, error: (e && e.message) || String(e), date: target, total: day.total, text };
+  /* 2026-12-01：QQ 对同一发件人偶发 4xx 灰名单（E_DELIVERY_FAILED: temporary delivery failure），
+     旧代码只发一次就放弃 → 那几天的日报直接消失。这里对可重试错误做 2 次退避重试。 */
+  const mail = { from: FROM_EMAIL, to: TARGET_EMAIL, subject, text };
+  const RETRYABLE = ['E_DELIVERY_FAILED', 'E_RATE_LIMIT_EXCEEDED', 'E_INTERNAL_SERVER_ERROR'];
+  let sent = null;
+  let lastErr = null;
+  let attempts = 0;
+  for (let i = 0; i < 3; i++) {
+    attempts = i + 1;
+    try {
+      sent = await env.MAILCHANNELS.send(mail);
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      const code = (e && e.code) || '';
+      if (RETRYABLE.indexOf(code) < 0 || i === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, i === 0 ? 8000 : 15000));
+    }
   }
+
+  if (!lastErr) {
+    const r = {
+      ok: true, date: target, total: day.total, text, attempts,
+      messageId: (sent && sent.messageId) || null,
+    };
+    await writeReceipt(env, r, source);
+    return r;
+  }
+  const r = {
+    ok: false, error: (lastErr && lastErr.message) || String(lastErr),
+    code: (lastErr && lastErr.code) || null, attempts,
+    date: target, total: day.total, text,
+  };
+  await writeReceipt(env, r, source);
+  console.error('Daily email failed after retries:', r.attempts, r.code, r.error);
+  return r;
 }
 
 /* ==================== Worker 入口 ==================== */
@@ -335,6 +392,18 @@ async function sendDailyReport(env, ctx, dateKey) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // 排障：读最近一次日报的发信回执（不触发任何统计/发信）
+    if (request.method === 'GET' && url.searchParams.get('receipt')) {
+      if (env.REPORT_TOKEN && url.searchParams.get('token') !== env.REPORT_TOKEN) {
+        return new Response('Forbidden', { status: 403, headers: CORS });
+      }
+      const raw = env.EXPORT_LOG ? await env.EXPORT_LOG.get('report:last') : null;
+      return new Response(raw || 'no receipt', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
+      });
+    }
 
     // 手动预览日报（只返回文本，不发邮件）：GET /api/export-log?daily=1[&date=YYYY-MM-DD]
     // ❗必须带 token：这个接口要做**全量 KV list + 逐条 get**，公开可打 = 读放大放大器
@@ -364,9 +433,9 @@ export default {
         return new Response('Forbidden', { status: 403, headers: CORS });
       }
       const target = url.searchParams.get('date') || null;
-      const r = await sendDailyReport(env, ctx, target);
+      const r = await sendDailyReport(env, ctx, target, 'manual');
       return new Response(
-        JSON.stringify({ ok: r.ok, date: r.date, total: r.total, error: r.error || null }, null, 2),
+        JSON.stringify({ ok: r.ok, date: r.date, total: r.total, error: r.error || null, code: r.code || null }, null, 2),
         { status: r.ok ? 200 : 500, headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS } }
       );
     }
@@ -461,11 +530,26 @@ export default {
    */
   async scheduled(event, env, ctx) {
     console.log('scheduled fired at', new Date().toISOString(), 'cron=', event && event.cron);
+    /* 2026-12-01：cron 每天 00:00 都触发成功（analytics 确认），但日报邮件连续没到；
+       同一段统计+发信代码用 fetch 手动补发却每次都能收到。
+       → 改为「cron 只当闹钟，真正发信走 fetch 路由」，让重活（全量 KV list + 逐条 get）
+       在已被验证可靠的请求上下文里跑，而不是 scheduled 上下文。
+       自请求经过公网回到本站 /api/export-log?daily-send=1，不会递归触发 scheduled。 */
     try {
-      const r = await sendDailyReport(env, ctx, null);
-      console.log('daily report result:', JSON.stringify({ ok: r.ok, date: r.date, total: r.total, error: r.error }));
+      if (!env.REPORT_TOKEN) throw new Error('no REPORT_TOKEN for self-call');
+      const u = 'https://057300.xyz/api/export-log?daily-send=1&token=' + encodeURIComponent(env.REPORT_TOKEN);
+      const resp = await fetch(u);
+      const body = await resp.text();
+      await writeReceipt(env, {
+        ok: resp.ok,
+        error: resp.ok ? null : body.slice(0, 200),
+      }, 'cron-selfcall');
+      console.log('cron self-call result:', resp.status, body.slice(0, 200));
     } catch (e) {
-      console.error('daily report failed:', (e && e.stack) || e);
+      await writeReceipt(env, {
+        ok: false, error: (e && e.message) || String(e), code: (e && e.code) || null,
+      }, 'cron-selfcall');
+      console.error('cron self-call failed:', (e && e.stack) || e);
     }
   },
 };
