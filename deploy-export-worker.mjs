@@ -27,8 +27,9 @@ const ACC = env.CF_ACCOUNT_ID || 'cba5e4540ec02cc4b90f7ea0d8077e57';
 const ZONE = env.CF_ZONE_ID || '48fe0dc25465336fa22755d34f10698c';
 const NAME = 'diecut-export-log';
 const TARGET = 'baoshenfei@qq.com';
-// 每日日报 Cron：UTC 00:00 = 北京时间 08:00
-const CRON = '0 0 * * *';
+// 2026-12-02：改为每小时检查一次——QQ 偶发临时拒收，08:00 失败后
+// 后续整点会自动补发（Worker 用 KV report:sent:<date> 去重，成功过就跳过）。
+const CRON = '0 * * * *';
 const BASE = 'https://api.cloudflare.com/client/v4';
 const H = { Authorization: 'Bearer ' + TOKEN };
 
@@ -141,10 +142,10 @@ async function main() {
       body: JSON.stringify([{ cron: CRON }]),
     });
     if (!set.ok) { console.error('✗ 配置 Cron 失败', set.status, JSON.stringify(set.body).slice(0, 400)); process.exit(1); }
-    console.log('✓ 配置 Cron', CRON, '(UTC) = 北京时间 08:00');
+    console.log('✓ 配置 Cron', CRON, '(UTC) —— 每小时检查，当天日报未发成功会自动补发');
   }
 
-  console.log('\n完成。Worker 立即生效。Cron 定时器已配置，每日北京时间 08:00 自动发日报。');
+  console.log('\n完成。Worker 立即生效。Cron 每小时检查一次；北京时间 08:00 首次发，失败则后续整点自动补发，成功过就不再重复。');
 }
 
 main().catch((e) => { console.error('FATAL', e); process.exit(1); });

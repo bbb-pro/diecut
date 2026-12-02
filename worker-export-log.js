@@ -18,7 +18,11 @@
  */
 
 const TARGET_EMAIL = 'baoshenfei@qq.com';
-const FROM_EMAIL = 'noreply@057300.xyz';
+/* 2026-12-02：QQ 把 noreply@057300.xyz 这个发件地址判成临时投递失败
+   （E_DELIVERY_FAILED），换成 reports@057300.xyz 同一域名立刻投递成功。
+   → 主发件人改用 reports@，noreply@ 留作重试时的备用地址。 */
+const FROM_EMAIL = 'reports@057300.xyz';
+const FROM_FALLBACK = 'noreply@057300.xyz';
 
 // 是否每次导出都发实时邮件。
 // 2026-10-25 起改为「只发每日汇总日报」——每次导出都发会被几十封邮件淹没。
@@ -227,6 +231,7 @@ async function writeReceipt(env, r, source) {
       code: r.code || null,
       messageId: r.messageId || null,
       attempts: r.attempts || 1,
+      from: r.from || null,
     }));
   } catch (e) {
     console.error('receipt write failed:', (e && e.message) || e);
@@ -350,36 +355,45 @@ async function sendDailyReport(env, ctx, dateKey, source) {
 
   /* 2026-12-01：QQ 对同一发件人偶发 4xx 灰名单（E_DELIVERY_FAILED: temporary delivery failure），
      旧代码只发一次就放弃 → 那几天的日报直接消失。这里对可重试错误做 2 次退避重试。 */
-  const mail = { from: FROM_EMAIL, to: TARGET_EMAIL, subject, text };
   const RETRYABLE = ['E_DELIVERY_FAILED', 'E_RATE_LIMIT_EXCEEDED', 'E_INTERNAL_SERVER_ERROR'];
   let sent = null;
   let lastErr = null;
   let attempts = 0;
+  let fromUsed = FROM_EMAIL;
   for (let i = 0; i < 3; i++) {
     attempts = i + 1;
+    fromUsed = i % 2 === 0 ? FROM_EMAIL : FROM_FALLBACK;
     try {
-      sent = await env.MAILCHANNELS.send(mail);
+      sent = await env.MAILCHANNELS.send({ from: fromUsed, to: TARGET_EMAIL, subject, text });
       lastErr = null;
       break;
     } catch (e) {
       lastErr = e;
       const code = (e && e.code) || '';
       if (RETRYABLE.indexOf(code) < 0 || i === 2) break;
-      await new Promise((resolve) => setTimeout(resolve, i === 0 ? 8000 : 15000));
+      await new Promise((resolve) => setTimeout(resolve, i === 0 ? 20000 : 40000));
     }
   }
 
   if (!lastErr) {
     const r = {
-      ok: true, date: target, total: day.total, text, attempts,
+      ok: true, date: target, total: day.total, text, attempts, from: fromUsed,
       messageId: (sent && sent.messageId) || null,
     };
+    /* 成功标记：cron 改成每小时检查一次，成功过就不再补发，避免重复邮件 */
+    try {
+      await env.EXPORT_LOG.put('report:sent:' + target, JSON.stringify({
+        ts: Date.now(), messageId: r.messageId, from: fromUsed,
+      }));
+    } catch (e) {
+      console.error('sent flag write failed:', (e && e.message) || e);
+    }
     await writeReceipt(env, r, source);
     return r;
   }
   const r = {
     ok: false, error: (lastErr && lastErr.message) || String(lastErr),
-    code: (lastErr && lastErr.code) || null, attempts,
+    code: (lastErr && lastErr.code) || null, attempts, from: fromUsed,
     date: target, total: day.total, text,
   };
   await writeReceipt(env, r, source);
@@ -403,6 +417,34 @@ export default {
         status: 200,
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
       });
+    }
+
+    // 诊断端点：指定 from/to 各发一封测试信，用来区分「发件域被拒」还是「收件箱被拒」
+    if (request.method === 'GET' && url.searchParams.get('test-mail')) {
+      if (env.REPORT_TOKEN && url.searchParams.get('token') !== env.REPORT_TOKEN) {
+        return new Response('Forbidden', { status: 403, headers: CORS });
+      }
+      if (!env.MAILCHANNELS) return new Response('no MAILCHANNELS binding', { status: 500, headers: CORS });
+      const from = url.searchParams.get('from') || FROM_EMAIL;
+      const to = url.searchParams.get('to') || TARGET_EMAIL;
+      // 只允许本站发件地址，别让这个诊断端点变成开放 relays
+      if (!/^[A-Za-z0-9._%+-]+@057300\.xyz$/.test(from)) {
+        return new Response('Forbidden: from must be @057300.xyz', { status: 403, headers: CORS });
+      }
+      try {
+        const sent = await env.MAILCHANNELS.send({
+          from, to, subject: '刀模日报发信测试', text: 'delivery test',
+        });
+        return new Response(JSON.stringify({ ok: true, from, to, messageId: (sent && sent.messageId) || null }), {
+          status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
+        });
+      } catch (e) {
+        return new Response(JSON.stringify({
+          ok: false, from, to, error: (e && e.message) || String(e), code: (e && e.code) || null,
+        }), {
+          status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
+        });
+      }
     }
 
     // 手动预览日报（只返回文本，不发邮件）：GET /api/export-log?daily=1[&date=YYYY-MM-DD]
@@ -536,6 +578,13 @@ export default {
        在已被验证可靠的请求上下文里跑，而不是 scheduled 上下文。
        自请求经过公网回到本站 /api/export-log?daily-send=1，不会递归触发 scheduled。 */
     try {
+      // 成功标记：同一天的日报只发一次，后续小时检查到就直接跳过
+      const target = bjDateKey(Date.now() - 24 * 3600 * 1000);
+      const flag = env.EXPORT_LOG ? await env.EXPORT_LOG.get('report:sent:' + target) : null;
+      if (flag) {
+        console.log('daily report already sent for', target, flag);
+        return;
+      }
       if (!env.REPORT_TOKEN) throw new Error('no REPORT_TOKEN for self-call');
       const u = 'https://057300.xyz/api/export-log?daily-send=1&token=' + encodeURIComponent(env.REPORT_TOKEN);
       const resp = await fetch(u);
