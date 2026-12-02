@@ -65,8 +65,10 @@ jobs:
 
           # 只暂存同步产物，避免把临时文件 / 备份目录带进仓库
           # index.html 也算产物：build_box_pages.js 会回写它头部的盒型总数 / 分类数
+          # box.html 也是产物：②c 的 bump-assets.mjs 会重写它的 ?v= 版本串
+          #   （漏掉它 → 工具页停在旧哈希，老浏览器缓存旧 JS 配新 HTML 会崩）
           # boxinfo_raw.json = 上游盒型名称/标签/描述的快照；en/ = 英文站（同样是生成物，漏掉会让英文页永远停在旧模板）
-          git add -- packmage_data.js packmage_boxlib_zh.js boxinfo_raw.json data box en sitemap.xml robots.txt index.html
+          git add -- packmage_data.js packmage_boxlib_zh.js boxinfo_raw.json data box en sitemap.xml robots.txt index.html box.html
 
           if git diff --cached --quiet; then
             echo "无变化，跳过提交" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -7,15 +7,21 @@
  *   node sync_boxlib.js --force            # 几何全量重下（慢，约 1294 次请求）
  *   node sync_boxlib.js --skip-thumbs      # 跳过缩略图（本地网络慢时用）
  *   node sync_boxlib.js --skip-geo         # 只刷新清单，不抓几何
- *   node sync_boxlib.js --only=thumbs      # 只跑某一步（lib|info|build|infojs|pages|thumbs）
+ *   node sync_boxlib.js --only=thumbs      # 只跑某一步（lib|info|build|infojs|bump|pages|thumbs）
  *
  * 链路（每一步都能单独重跑、幂等）：
  *   1. download_all_boxes.js --refresh-lib   上游清单 + 缺失几何 → packmage_boxlib_zh.js / packmage_data.js
  *   1b. fetch_boxinfo.mjs                    上游详情页「名称/标签/描述」→ boxinfo_raw.json（增量）
  *   2. build_v2.js                           → data/catalog.js + data/geo/NN.js
  *   2b. build_boxinfo.js                     → data/info/NN.js（适用场景 / 结构材质 / 结构说明）
+ *   2c. tools/bump-assets.mjs                → 重写 index.html / box.html 的 ?v= 版本串
  *   3. build_box_pages.js                    → box/<ID>/ + en/box/<ID>/ + sitemap.xml
  *   4. tools/fetch_thumbs.py                 → data/thumbs/{id}-M.png（只补缺）
+ *
+ * ⚠️ 2c 必须排在 3 前面：build_box_pages.js 的英文页会读 index.html 上已写好的
+ *    `assets/common.js?v=<hash>`（assetVer()），bump 在后会让英文页永远拿旧版本串。
+ *    2026-12-02 修：此前 CI 只改 data 不 bump，页面 ?v= 停在旧哈希，
+ *    老浏览器缓存的旧 JS 配新 HTML 有崩溃风险。
  *
  * 说明：产物必须进仓库（静态站点直接读），所以本脚本不负责 commit/push，
  *       推送由 .github/workflows/sync-boxlib.yml 或人工完成。
@@ -44,6 +50,9 @@ const STEPS = [
   { key: 'info',   name: '①b 抓盒型信息',    script: [NODE, ['fetch_boxinfo.mjs'].concat(has('--force') ? ['--force'] : [])] },
   { key: 'build',  name: '② 编译前端数据',   script: [NODE, ['build_v2.js']] },
   { key: 'infojs', name: '②b 生成信息分片',  script: [NODE, ['build_boxinfo.js']] },
+  /* ②c：data 改完就必须 bump，且必须排在 build_box_pages.js 之前 ——
+     后者的英文页 assetVer() 从 index.html 读版本串，bump 晚了就会复制旧串。 */
+  { key: 'bump',   name: '②c 同步资源版本串', script: [NODE, ['tools/bump-assets.mjs']] },
   { key: 'pages',  name: '③ 生成 SEO 落地页', script: [NODE, ['build_box_pages.js']] },
   { key: 'thumbs', name: '④ 抓立体缩略图',   script: [PY,   ['tools/fetch_thumbs.py', '--allow-missing']] },
 ];
