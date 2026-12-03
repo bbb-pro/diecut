@@ -872,6 +872,13 @@
     document.querySelectorAll('#unitToggle button').forEach(function (b) {
       b.classList.toggle('on', b.dataset.u === unit);
     });
+    /* 长宽高步长跟随单位：mm 模式 5mm；in 模式换算成等长英寸值（5×MM2IN≈0.197），
+       否则切到 in 后上下箭头一格跳 5 英寸，完全没法微调。2026-12-03 */
+    var dimStep = unit === 'in' ? String(Math.round(5 * V2.MM2IN * 1000) / 1000) : '5';
+    ['L', 'W', 'D'].forEach(function (k) {
+      var el = $('dim' + k);
+      if (el) el.step = dimStep;
+    });
   }
 
   function sizeVal(side) {
